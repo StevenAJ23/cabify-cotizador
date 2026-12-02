@@ -1,16 +1,20 @@
-import pickle
 from pathlib import Path
 from datetime import datetime
 import sqlite3
 import numpy as np
+import pandas as pd
 import streamlit as st
-import Orange
+from xgboost import XGBRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error
 
 st.set_page_config(page_title='Cabify | Cotizador académico', page_icon='🚕', layout='centered')
 st.markdown('''<style>.stApp {background:#f7f5fc;color:#211637} [data-testid="stHeader"] {background:#f7f5fc} .stButton button {background:#6534c7;color:white;border:0;border-radius:10px} .stButton button:hover {background:#50259f;color:white} </style>''', unsafe_allow_html=True)
 st.title('Cabify | Cotizador inteligente')
 st.caption('Prototipo académico · CRISP-DM · Fase 6')
 FEATURES = ['distancia_km','duracion_min','lluvia','hora_pico']
+TARGET = 'tarifa_usd'
+DATA = Path(__file__).with_name('data') / 'Taller_1_Taxis_120500.csv'
 DB = Path(__file__).with_name('cotizaciones.db')
 
 def connect():
@@ -18,51 +22,33 @@ def connect():
     con.execute('CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY, fecha TEXT, distancia REAL, duracion REAL, lluvia INTEGER, pico INTEGER, tarifa REAL, confirmada INTEGER DEFAULT 0, real REAL)')
     return con
 
-@st.cache_resource
-def load_model(data):
-    model = pickle.loads(data)
-    if not isinstance(model, Orange.base.Model):
-        raise ValueError('El archivo no contiene un modelo de Orange.')
-    if set(v.name for v in model.original_domain.attributes) != set(FEATURES):
-        raise ValueError('El modelo no tiene exactamente las cuatro variables del taller.')
-    if model.original_domain.class_var is None or model.original_domain.class_var.name != 'tarifa_usd' or not model.original_domain.class_var.is_continuous:
-        raise ValueError('La variable objetivo debe ser tarifa_usd numérica.')
-    return model
+@st.cache_resource(show_spinner='Entrenando el modelo con el dataset del taller...')
+def train_model():
+    df = pd.read_csv(DATA).dropna(subset=FEATURES + [TARGET])
+    X_tr, X_te, y_tr, y_te = train_test_split(df[FEATURES], df[TARGET], test_size=0.2, random_state=42)
+    model = XGBRegressor(n_estimators=300, learning_rate=0.1, max_depth=6, random_state=42)
+    model.fit(X_tr, y_tr)
+    mae = float(mean_absolute_error(y_te, model.predict(X_te)))
+    return model, mae, len(X_tr), len(X_te)
 
 def predict(model, values):
-    row = []
-    for var in model.original_domain.attributes:
-        val = values[var.name]
-        if var.is_discrete:
-            labels = [str(x).strip().lower() for x in var.values]
-            candidates = ('1','1.0','sí','si','yes','true') if val == 1 else ('0','0.0','no','false')
-            idx = next((labels.index(c) for c in candidates if c in labels), None)
-            if idx is None:
-                raise ValueError(f'Categorías no reconocidas en {var.name}: {var.values}')
-            row.append(idx)
-        else:
-            row.append(float(val))
-    table = Orange.data.Table.from_numpy(Orange.data.Domain(model.original_domain.attributes), np.array([row], dtype=float))
-    price = float(np.asarray(model(table)).ravel()[0])
+    price = float(model.predict(pd.DataFrame([values], columns=FEATURES))[0])
     if not np.isfinite(price) or price < 0:
         raise ValueError('El modelo devolvió una tarifa inválida.')
     return price
 
-MODEL_PATH = Path(__file__).with_name('modelo.pkcls')
-
 with st.sidebar:
     st.header('Modelo predictivo')
     model = None
-    if MODEL_PATH.exists():
-        try:
-            model = load_model(MODEL_PATH.read_bytes())
-            st.success('Modelo cargado')
-            st.write(type(model).__name__)
-        except Exception as e:
-            st.error(str(e))
-    else:
-        st.warning('No se encontró modelo.pkcls en el repositorio.')
-    st.caption('MAE en validación del taller: USD 2,495. Prueba final independiente pendiente de documentar.')
+    try:
+        model, mae, n_tr, n_te = train_model()
+        st.success('Modelo entrenado')
+        st.write('Gradient Boosting (XGBoost)')
+        st.caption(f'Entrenado con {n_tr:,} viajes · evaluado con {n_te:,} (20 % reservado).')
+        st.metric('MAE en prueba', f'USD {mae:.3f}')
+        st.caption('Criterio del taller: MAE ≤ USD 3 — ' + ('cumple.' if mae <= 3 else 'no cumple.'))
+    except Exception as e:
+        st.error(f'No se pudo entrenar el modelo: {e}')
 
 cot, hist = st.tabs(['Cotizar viaje','Monitoreo'])
 with cot:
@@ -75,7 +61,7 @@ with cot:
         peak = b.radio('¿Hora pico?', ['No','Sí'], horizontal=True)
         submit = st.form_submit_button('Calcular tarifa', use_container_width=True, disabled=model is None)
     if model is None:
-        st.info('Carga el modelo entrenado de Orange para habilitar las predicciones reales.')
+        st.info('El modelo no está disponible.')
     if submit and model is not None:
         try:
             price = predict(model, dict(zip(FEATURES,[distance,duration,int(rain=='Sí'),int(peak=='Sí')])))
@@ -108,7 +94,6 @@ with hist:
                 with connect() as con:
                     con.execute('UPDATE quotes SET real=? WHERE id=?',(observed,rid))
                 st.rerun()
-        import pandas as pd
         df=pd.DataFrame(rows,columns=['ID','Fecha','Distancia','Duración','Lluvia','Hora pico','Tarifa estimada','Confirmada','Tarifa observada'])
         st.dataframe(df,hide_index=True,use_container_width=True)
         st.download_button('Exportar registro CSV',df.to_csv(index=False).encode('utf-8'),'cotizaciones.csv','text/csv')

@@ -1,5 +1,5 @@
 streamlit==1.68.0
-Orange3==3.41.0
 numpy
 pandas
+scikit-learn
 xgboost==3.4.1
