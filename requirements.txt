@@ -1,0 +1,5 @@
+streamlit==1.68.0
+Orange3==3.41.0
+numpy
+pandas
+xgboost==3.4.1
